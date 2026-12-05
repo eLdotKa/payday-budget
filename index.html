@@ -17,7 +17,9 @@ textarea{width:100%;resize:vertical;border:1px solid #c5d1c6;border-radius:8px;p
 #backup-status{margin:14px 0;color:#244c3d}#backup-share[hidden]{display:none}
 
 [hidden]{display:none!important}.lock-card{max-width:440px;margin:8vh auto;padding:28px;background:white;border-radius:24px}.lock-card input{font-size:26px;letter-spacing:8px}.lock-card small{display:block;margin-top:24px;color:#59665f}#unlock-error{color:#a52f32}#lock-now{margin-left:auto}header{gap:12px;flex-wrap:wrap}
-</style></head><body><header><div class="brand"><i>≋</i> Payday <small>Budget Pro</small></div><button id="lock-now" type="button" hidden>Zablokuj</button><label><span id="profile-label">Profil</span> <select id="profile"><option>Łukasz</option><option value="Żona">Żona</option></select></label></header><main><nav id="nav" aria-label="Nawigacja"></nav><div id="content"></div></main><dialog id="modal"><form id="form"><div class="line"><h2 id="title"></h2><button type="button" id="cancel" aria-label="Zamknij">×</button></div><div id="fields"></div><p id="error" role="alert"></p><button class="primary">Zapisz</button></form></dialog><button type="button" id="language-switch" aria-label="Switch to English">EN</button><input type="file" hidden id="file" accept=".json,application/json"><div id="toast" role="status"></div><script type="module">import { setupPWA } from './pwa.js';
+</style><link rel="stylesheet" href="./theme.css"><script>try{document.documentElement.dataset.theme=localStorage.getItem("payday-theme")||"dark"}catch{}</script></head><body><header><div class="brand"><i>≋</i> Payday <small>Budget Pro</small></div><button id="lock-now" type="button" hidden>Zablokuj</button><label><span id="profile-label">Profil</span> <select id="profile"><option>Łukasz</option><option value="Żona">Żona</option></select></label></header><main><nav id="nav" aria-label="Nawigacja"></nav><div id="content"></div></main><dialog id="modal"><form id="form"><div class="line"><h2 id="title"></h2><button type="button" id="cancel" aria-label="Zamknij">×</button></div><div id="fields"></div><p id="error" role="alert"></p><button class="primary">Zapisz</button></form></dialog><button type="button" id="language-switch" aria-label="Switch to English">EN</button><input type="file" hidden id="file" accept=".json,application/json"><div id="toast" role="status"></div><script type="module">import { setupPWA } from './pwa.js';
+import { sharedTotals } from './shared.js';
+import { setupCloud } from './cloud.js';
 const key='payday-language';
 let language='pl';
 try{language=localStorage.getItem(key)==='en'?'en':'pl'}catch{}
@@ -49,7 +51,7 @@ function metrics(c,date=today()){
  return {income,spent,paid,due,remaining,expected,balance,adjustment,free,days,daily:days?Math.floor(free/days):0,used,reserved}
 }
 function makeProfile(){return {freq:'monthly',day:1,cycles:[],rules:[],cats:[...cats],order:['daily','days'],goals:[]}}
-const fresh=()=>({version:1,active:'Łukasz',profiles:{'Łukasz':makeProfile(),'Żona':makeProfile()}});
+const fresh=()=>({version:1,active:'Łukasz',household:{method:'equal',share:50},profiles:{'Łukasz':makeProfile(),'Żona':makeProfile()}});
 
 function migrateLayout(state){
  for(const profile of Object.values(state?.profiles??{})){
@@ -64,12 +66,12 @@ function fillBills(c,rule){
   const exists=c.bills.some(b=>b.rule===rule.id&&(b.scheduled||b.date)===date);
   if(exists||(c.skipped||[]).includes(rule.id+'@'+date))continue;
   c.bills.push({id:id(),rule:rule.id,name:rule.name,date,scheduled:date,amount:rule.amount,
-   estimated:rule.variable===true,paid:false,...(rule.cat?{cat:rule.cat}:{})});
+   estimated:rule.variable===true,shared:rule.shared===true,paid:false,...(rule.cat?{cat:rule.cat}:{})});
  }
 }
 function startBillSeries(profile,c,bill,mode){
  const rule={id:id(),name:bill.name,day:Number(bill.date.slice(-2)),start:bill.date,
-  amount:bill.amount,variable:mode==='variable',...(bill.cat?{cat:bill.cat}:{})};
+  amount:bill.amount,variable:mode==='variable',shared:bill.shared===true,...(bill.cat?{cat:bill.cat}:{})};
  profile.rules.push(rule);
  bill.rule=rule.id;
  bill.scheduled=bill.date;
@@ -218,7 +220,7 @@ const select=(label,name,values,v)=>'<label>'+label+'<select name="'+name+'">'+O
 const named=(label,val='')=>field(label,'name','text',val,'required maxlength="80"');
 const cents=s=>Math.round(Number(s)*100), last=a=>a[a.length-1], total=(a)=>sum(a,x=>x.amount);
 const tabs=[l('Pulpit',"Dashboard"),l('Wydatki',"Spending"),l('Rachunki',"Bills"),l('Oszczędności',"Savings"),l('Kalendarz',"Calendar"),l('Raporty',"Reports"),l('Ustawienia',"Settings")];
-let db,state,revision=0,tab=l('Pulpit',"Dashboard"),daily=false,hist='',reportMonth='',cal='',drag='',saveForm,busy=false,timer;
+let syncMeta={},sharedMonth='',db,state,revision=0,tab=l('Pulpit',"Dashboard"),daily=false,hist='',reportMonth='',cal='',drag='',saveForm,busy=false,timer;
 const languageButton=$('#language-switch');
 $('#lock-now').onclick=lockApp;
 $('#lock-now').textContent=l('Zablokuj','Lock');
@@ -246,15 +248,15 @@ const pwa=setupPWA({l, toast, getState:()=>state, onChange:()=>{if(state&&tab===
 let vault=null,lockPending=false,idleTimer;
 const privacyChannel=typeof BroadcastChannel==='function'?new BroadcastChannel('payday-privacy'):null;
 privacyChannel?.addEventListener('message',()=>{if(!busy)location.reload();else lockPending=true});
-async function storeRecord(draft,protection=vault){
+async function storeRecord(draft,protection=vault,meta=syncMeta){
  const payload=protection?{encrypted:await sealState(draft,protection)}:{state:draft};
  const tx=db.transaction('budget','readwrite'),st=tx.objectStore('budget');
- await new Promise((ok,no)=>{const r=st.get(1);r.onsuccess=()=>{if((r.result?.revision??0)!==revision){tx.abort();return}st.put({revision:revision+1,...payload},1)};tx.oncomplete=ok;tx.onabort=()=>no(Error(l('Dane zmieniły się. Odśwież aplikację.','Data changed. Refresh the app.')));tx.onerror=()=>no(tx.error)});
- revision++;
+ await new Promise((ok,no)=>{const r=st.get(1);r.onsuccess=()=>{if((r.result?.revision??0)!==revision){tx.abort();return}st.put({revision:revision+1,sync:meta,...payload},1)};tx.oncomplete=ok;tx.onabort=()=>no(Error(l('Dane zmieniły się. Odśwież aplikację.','Data changed. Refresh the app.')));tx.onerror=()=>no(tx.error)});
+ revision++;syncMeta=meta;
 }
 async function write(change){
  if(busy||!state)return;busy=true;
- try{const draft=structuredClone(state);change(draft,draft.profiles[draft.active],last(draft.profiles[draft.active].cycles));await storeRecord(draft);state=draft;render();pwa.sync().catch(()=>{});return true}
+ try{const draft=structuredClone(state);change(draft,draft.profiles[draft.active],last(draft.profiles[draft.active].cycles));await storeRecord(draft,vault,{...syncMeta,dirty:true});state=draft;render();pwa.sync().catch(()=>{});cloud.kick();return true}
  finally{busy=false;if(lockPending){lockPending=false;location.reload()}}
 }
 function lockApp(){
@@ -274,7 +276,7 @@ function showUnlock(){
   try{const saved=await req(db.transaction('budget').objectStore('budget').get(1));
    if(!saved?.encrypted){location.reload();return}
    const opened=await openState(saved.encrypted,pin);if(document.hidden)return;
-   state=migrateLayout(opened.state);vault=opened.vault;revision=saved.revision;$('#profile').disabled=false;render();activity();pwa.sync().catch(()=>{});
+   state=migrateLayout(opened.state);vault=opened.vault;revision=saved.revision;syncMeta=saved.sync||{};$('#profile').disabled=false;render();activity();pwa.sync().catch(()=>{});cloud.kick();
   }catch{$('#unlock-error').textContent=l('Nieprawidłowy PIN lub uszkodzone dane.','Incorrect PIN or damaged data.');await new Promise(r=>setTimeout(r,1000))}
   finally{button.disabled=false}
  };
@@ -365,36 +367,38 @@ function render(){
  $('#lock-now').hidden=!vault;
  setTimeout(paydayPrompt,0);
  renderedDate=today();
- const pr=p(),c=cur();$('#profile').value=state.active;$('#nav').hidden=daily;$('#nav').style.display=daily?'none':'';$('#nav').innerHTML=tabs.map(n=>btn(n,'tab',n,tab===n?'active':'')).join('');
- if(!c&&tab!==l('Ustawienia',"Settings")){out.innerHTML=top(l('Twój budżet',"Your budget"))+l('<section class="hero setup"><b>Profil ',"<section class=\"hero setup\"><b>Profile ")+esc(displayProfile())+l('</b><h1>Pierwszy cykl wypłaty</h1><p>Podaj kwotę ostatniej wypłaty. Budżet obejmie okres do dnia przed następną wypłatą.</p>',"</b><h1>First pay cycle</h1><p>Enter your latest take-home pay. Your budget runs until the day before your next payday.</p>")+btn(l('Wpisz pierwszą wypłatę',"Enter first pay"),'setup','','primary')+' '+btn(l('Przenieś dane z kopii JSON','Import existing JSON backup'),'import')+'</section>';return}
+ const pr=p(),c=cur();$('#profile').value=state.active;$('#nav').hidden=daily;$('#nav').style.display=daily?'none':'';$('#nav').innerHTML=tabs.map(n=>btn(n,'tab',n,tab===n?'active':'')).join('')+btn(l('Więcej','More'),'more','',tabs.indexOf(tab)>2?'more-nav active':'more-nav');
+ if(!c&&tab!==l('Ustawienia',"Settings")){out.innerHTML=top(l('Twój budżet',"Your budget"))+l('<section class="hero setup"><b>Profil ',"<section class=\"hero setup\"><b>Profile ")+esc(displayProfile())+l('</b><h1>Pierwszy cykl wypłaty</h1><p>Podaj kwotę ostatniej wypłaty. Budżet obejmie okres do dnia przed następną wypłatą.</p>',"</b><h1>First pay cycle</h1><p>Enter your latest take-home pay. Your budget runs until the day before your next payday.</p>")+btn(l('Wpisz pierwszą wypłatę',"Enter first pay"),'setup','','primary')+' '+btn(l('Przenieś dane z kopii JSON','Import existing JSON backup'),'import')+'</section>'+cloud.panel();return}
  const m=c&&metrics(c);
  const basis=c&&Number.isSafeInteger(c.actual)&&Number.isSafeInteger(c.checkedExpected)?l(' · Na podstawie salda z ',' · Based on balance checked ')+date(c.checkedOn):l(' · Na podstawie wpisów',' · Based on recorded transactions');
  if(daily){out.innerHTML='<section class="daily">'+top('Daily Check',btn(l('Zamknij',"Close"),'daily'))+hero(l('Wolne środki',"Free money"),m.free,date(c.start)+l(' – do wypłaty '," – next payday ")+date(c.end)+basis)+cards(m,['daily','days'])+btn(l('Dodaj wydatek',"Add expense"),'expense','','primary')+'</section>';return}
- const expRows=a=>a.map(x=>row(x.name,x.cat+' · '+date(x.date),gb(x.amount),editBtns('expense',x))).join('');
+ const expRows=a=>a.map(x=>row(x.name,x.cat+' · '+date(x.date)+(x.shared?l(' · Wspólny',' · Shared'):''),gb(x.amount),editBtns('expense',x))).join('');
  const bills=(items,edit,archive=false)=>items.map(x=>{
   const status=archive?null:estimateStatus(x);
   const detail=status?status.label:x.paid?l('Opłacony',"Paid"):x.date<today()?l('Po terminie',"Overdue"):l('Do zapłaty',"To pay");
   const actions=!edit?'':status?btn(l('Potwierdź kwotę',"Confirm amount"),'bill',x.id,'confirm-action')+btn(l('Usuń',"Delete"),'del-bill',x.id):btn(x.paid?l('Cofnij wpłatę',"Undo payment"):l('Opłacony',"Paid"),'paid',x.id)+editBtns('bill',x);
-  return row(x.name,date(x.date)+' · '+detail,gb(x.amount),actions,status?.style||'');
+  return row(x.name,date(x.date)+' · '+detail+(x.shared?l(' · Wspólny',' · Shared'):''),gb(x.amount),actions,status?.style||'');
  }).join('');
- if(tab===l('Pulpit',"Dashboard")){const upcoming=c.bills.filter(x=>!x.paid).sort((a,b)=>a.date.localeCompare(b.date));
- out.innerHTML=top(l('Przegląd cyklu',"Cycle overview"),btn('Daily Check','daily')+btn(l('+ Dodaj wydatek',"+ Add expense"),'expense','','primary'))+hero(l('Wolne środki',"Free money"),m.free,l('Od ',"From ")+date(c.start)+l(' · Następna wypłata '," · Next payday ")+date(c.end)+basis)+cards(m,pr.order)+confirmationPanel(upcoming)+'<div class="columns">'+panel(l('Budżet do wypłaty',"Budget until payday"),row(l('Wypłata netto',"Take-home pay"),date(c.start),gb(c.salary),btn(l('Zmień kwotę',"Change amount"),'salary'))+(c.carry?row(l('Przeniesione z poprzedniego cyklu',"Carried forward"),'',gb(c.carry)):'')+(m.income?row(l('Dodatkowe wpływy','Additional income'),'',gb(m.income)):'')+row(l('Wydane i opłacone',"Spent and paid"),'',gb(m.spent+m.paid))+row(l('Pozostałe rachunki',"Unpaid bills"),'',gb(m.due))+row(l('Pozostałe plany',"Remaining spending plans"),'',gb(m.remaining))+row(l('Odłożone oszczędności',"Savings set aside"),'',gb(c.saved)))+panel(l('Najbliższe rachunki',"Upcoming bills"),bills(upcoming.slice(0,3),false)||empty(l('Brak oczekujących rachunków.',"No outstanding bills.")))+'</div>'+panel(l('Saldo i prognoza',"Balance and outlook"),compareBalance(c,m)+row(l('Ryzyko do wypłaty',"Payday risk"),l('Na podstawie wolnych środków',"Based on available funds"),risk(balanceCheck(c,m)?.available??m.free),btn('What If?','whatif')))+(!m.days?panel(l('Cykl dobiegł końca',"Your cycle has ended"),btn(l('Wpisz nową wypłatę',"Enter new pay"),'roll','','primary')):'');}
- if(tab===l('Pulpit',"Dashboard"))out.innerHTML+=panel(l('Saldo na koniec cyklu',"End-of-cycle balance"),forecastView(c,gb,date));
- if(tab===l('Pulpit',"Dashboard")&&c.expenses.length){
- const elapsed=Math.max(1,Math.min(diff(c.start,c.end),diff(c.start,today())+1)),previous=pr.cycles.at(-2);
- let insights='';
- for(const plan of c.plans){const used=m.used(plan.cat),left=plan.amount-used;if(used&&left>=0&&left/(used/elapsed)<m.days)insights+=row(plan.cat,l('Szacowany czas do wyczerpania limitu',"Estimated time until the budget runs out"),Math.ceil(left/(used/elapsed))+l(' dni'," days"))}
- if(previous){const days=Math.min(elapsed,diff(previous.start,previous.end)),periodSpend=x=>sum(x.expenses.filter(e=>diff(x.start,e.date)<days),e=>e.amount),before=periodSpend(previous);if(before)insights+=row(l('Zmiana wydatków',"Spending change"),l('Pierwsze ',"First ")+days+l(' dni obu cykli'," days of both cycles"),Math.round((periodSpend(c)/before-1)*100)+'%')}
- if(insights)out.innerHTML+=panel(l('Tempo wydatków',"Spending pace"),insights)}
+ if(tab===tabs[0]){
+ const upcoming=c.bills.filter(x=>!x.paid&&x.amount!==0).sort((a,b)=>a.date.localeCompare(b.date));
+ const visible=[['Wypłata netto','Take-home pay',c.salary],['Saldo przeniesione','Carried forward',c.carry],['Dodatkowe wpływy','Additional income',m.income],['Wydane i opłacone','Spent and paid',m.spent+m.paid],['Pozostałe rachunki','Unpaid bills',m.due],['Pozostałe plany','Remaining budgets',m.remaining],['Odłożone oszczędności','Savings set aside',c.saved]].filter(x=>x[2]!==0);
+ out.innerHTML='<p class="eyebrow">'+l('TWÓJ SPOKOJNIEJSZY BUDŻET','A LITTLE MORE PEACE OF MIND')+'</p>'+top(l('Dobrze wiedzieć, na czym stoisz.','Know where you stand.'),btn(l('Sprawdź saldo','Check balance'),'balance')+btn(l('+ Dodaj wydatek','+ Add expense'),'expense','','primary'))+hero(l('Do wydania','Available to spend'),m.free,l('Następna wypłata: ','Next payday: ')+date(c.end)+basis)+cards(m,pr.order.filter(k=>k==='days'?m.days!==0:m.daily!==0))+confirmationPanel(upcoming)+'<div class="columns">'+(visible.length?panel(l('Twój cykl w skrócie','Your cycle at a glance'),visible.map(x=>row(l(x[0],x[1]),'',gb(x[2]))).join('')):'')+(upcoming.length?panel(l('Najbliższe płatności','Coming up'),bills(upcoming.slice(0,3),false)):'')+'</div>';
+ if(c.expenses.some(x=>x.amount))out.innerHTML+=panel(l('Ostatnie wydatki','Recent spending'),expRows([...c.expenses].filter(x=>x.amount).sort((a,b)=>b.date.localeCompare(a.date)).slice(0,4)));
+ const shared=sharedTotals(state,today().slice(0,7),today());
+ if(shared.total)out.innerHTML+=panel(l('Wspólny dom','Our household'),row(l('Wydatki wspólne w tym miesiącu','Shared spending this month'),l('Łukasz: ','Łukasz: ')+gb(shared.paid[0])+l(' · Żona: ',' · Wife: ')+gb(shared.paid[1]),gb(shared.total),btn(l('Zobacz podział','View split'),'shared-open')));
+ if(!m.days)out.innerHTML+=panel(l('Czas na nową wypłatę','Time for your new pay'),btn(l('Wpisz nową wypłatę','Enter new pay'),'roll','','primary'));
+ }
  if(tab===l('Wydatki',"Spending"))out.innerHTML=top(l('Wydatki',"Spending"),btn(l('+ Plan kategorii',"+ Category budget"),'plan')+btn(l('+ Wydatek',"+ Expense"),'expense','','primary'))+panel(l('Planowane wydatki',"Planned spending"),c.plans.map(x=>row(x.cat,l('Wydano ',"Spent ")+gb(m.used(x.cat))+(m.reserved(x.cat)?l(' · Zarezerwowano '," · Reserved ")+gb(m.reserved(x.cat)):'')+l(' · Pozostało '," · Remaining ")+gb(Math.max(0,x.amount-m.used(x.cat)-m.reserved(x.cat))),gb(x.amount),editBtns('plan',x))).join('')||empty(l('Dodaj budżet dla kategorii, np. Food.',"Add a category budget, such as Food.")))+(c.bills.some(x=>x.cat&&!x.paid)?panel(l('Płatności do zapłaty',"Upcoming payments"),bills(c.bills.filter(x=>x.cat&&!x.paid).sort((a,b)=>a.date.localeCompare(b.date)),true)):'')+panel(l('Historia wydatków',"Spending history"),(expRows([...c.expenses].sort((a,b)=>b.date.localeCompare(a.date)))+bills(c.bills.filter(x=>x.cat&&x.paid),true))||empty(l('Brak wydatków w tym cyklu.',"No expenses in this cycle.")));
+ if(tab===tabs[1])out.innerHTML+=householdPanel();
  if(tab===tabs[1]&&(c.incomes||[]).length)out.innerHTML+=panel(l('Dodatkowe wpływy','Additional income'),c.incomes.map(x=>row(x.name,date(x.date),gb(x.amount),editBtns('income',x))).join(''));
  if(tab===l('Rachunki',"Bills"))out.innerHTML=top(l('Rachunki',"Bills"),btn(l('+ Rachunek',"+ Bill"),'bill','','primary'))+panel(l('W tym cyklu',"This cycle"),bills([...c.bills].sort((a,b)=>a.date.localeCompare(b.date)),true)||empty(l('Dodaj pierwszy rachunek lub Direct Debit.',"Add your first bill or Direct Debit.")))+panel(l('Miesięczne Direct Debits',"Monthly Direct Debits"),row(l('Łącznie miesięcznie','Monthly total'),l('Kwoty zmienne według ostatniego szacunku','Variable amounts use the latest estimate'),gb(total(pr.rules)))+row(l('Stałe opłaty','Fixed bills'),'',gb(total(pr.rules.filter(r=>!r.variable))))+row(l('Zmienne opłaty · szacunek','Variable bills · estimate'),'',gb(total(pr.rules.filter(r=>r.variable))))+pr.rules.map(x=>row(x.name,l('Dzień miesiąca: ',"Day of month: ")+x.day+(x.variable?l(' · Zmienna kwota (szacunek)'," · Variable amount (estimate)"):l(' · Stała kwota'," · Fixed amount")),gb(x.amount),editBtns('rule',x))).join('')||empty(l('Cykliczne rachunki pojawią się w odpowiednich cyklach.',"Recurring bills appear in the relevant cycles.")));
  if(tab===l('Oszczędności',"Savings"))out.innerHTML=top(l('Cele oszczędnościowe',"Savings goals"),btn(l('+ Nowy cel',"+ New goal"),'goal','','primary'))+pr.goals.map(x=>panel(esc(x.name),row(l('Odłożono',"Saved"),l('Cel ',"Target ")+gb(x.target),gb(x.balance),btn(l('Przelew',"Transfer"),'fund',x.id)+editBtns('goal',x))+'<div class="bar"><i style="width:'+Math.min(100,100*x.balance/x.target)+'%"></i></div>')).join('')+(pr.goals.length?'':empty(l('Dodaj cel, aby śledzić oszczędności.',"Add a goal to track your savings.")));
  if(tab===l('Raporty',"Reports")){const closed=pr.cycles.slice(0,-1),a=pr.cycles.slice(-12),r=a.map(x=>metrics(x)),salaries=sum(a,x=>x.salary),spent=sum(r,x=>x.spent+x.paid),savings=sum(a,x=>x.saved+(x.closingSaved||0)),group={};const transactions=x=>[...x.expenses,...x.bills.filter(b=>b.cat&&b.paid)];a.forEach(x=>transactions(x).forEach(e=>group[e.cat]=(group[e.cat]||0)+e.amount));const largest=a.flatMap(transactions).sort((a,b)=>b.amount-a.amount)[0],sc=c.plans.length?Math.round(100*c.plans.filter(x=>m.used(x.cat)<=x.amount).length/c.plans.length):null;
  const older=closed.find(x=>x.start===hist)||last(closed);out.innerHTML=top(l('Raporty',"Reports"))+monthReport(pr)+panel(l('Ostatnie ',"Last ")+a.length+l(' cykli · z bieżącym'," cycles · including the current cycle"),row(l('Średnia wypłata',"Average pay"),'',gb(salaries/a.length))+row(l('Średnie wydatki z rachunkami',"Average spending including bills"),'',gb(spent/a.length))+row(l('Średnie saldo końcowe',"Average closing balance"),l('Zamknięte cykle z tego okresu',"Closed cycles in this period"),a.filter(x=>x.closed).length?gb(sum(a.filter(x=>x.closed),x=>x.closingBalance)/a.filter(x=>x.closed).length):'—')+row(l('Stopa oszczędności',"Savings rate"),l('Odłożone środki / wypłaty',"Savings divided by pay"),salaries?(100*savings/salaries).toFixed(1)+'%':'—')+row(l('Największy wydatek',"Largest expense"),largest?.name||'—',largest?gb(largest.amount):'—'))+panel(l('Wydatki według kategorii',"Spending by category"),Object.entries(group).sort((a,b)=>b[1]-a[1]).map(([k,n])=>row(k,'',gb(n))+'<div class="bar"><i style="width:'+100*n/Math.max(1,...Object.values(group))+'%"></i></div>').join('')||empty(l('Brak danych.',"No data yet.")))+panel('Spending Score',row(l('Kategorie w budżecie',"Categories within budget"),l('Odsetek planów, których limit nie został przekroczony.',"Percentage of category budgets within their limit."),sc===null?'—':sc+'/100')+c.plans.filter(x=>m.used(x.cat)>x.amount).map(x=>row(x.cat,l('Ponad plan',"Over budget"),gb(m.used(x.cat)-x.amount))).join(''))+panel(l('Archiwum cykli',"Cycle archive"),older?l('<label>Cykl <select id="history">',"<label>Cycle <select id=\"history\">")+closed.map(x=>'<option '+(x===older?'selected':'')+' value="'+x.start+'">'+date(x.start)+'</option>').join('')+'</select></label>'+row(l('Wypłata netto',"Take-home pay"),date(older.start),gb(older.salary))+row(l('Dodatkowe wpływy','Additional income'),'',gb(metrics(older).income))+row(l('Saldo zamknięcia',"Closing balance"),'',gb(older.closingBalance))+row(l('Przeniesiono',"Carried forward"),'',gb(older.closingBalance-older.closingSaved))+row(l('Na oszczędności',"To savings"),'',gb(older.closingSaved))+older.expenses.map(x=>row(x.name,date(x.date),gb(x.amount))).join('')+bills(older.bills,false,true):empty(l('Tutaj pojawią się rozliczone cykle.',"Your closed cycles will appear here.")));}
+ if(tab===tabs[5]&&c)out.innerHTML+=panel(l('Kontrola salda','Balance check'),compareBalance(c,m))+panel(l('Prognoza do wypłaty','Forecast to payday'),forecastView(c,gb,date)+btn(l('Sprawdź planowany zakup','Try a planned purchase'),'whatif'));
  if(tab===l('Kalendarz',"Calendar")){cal=cal||today().slice(0,7);const [y,mo]=cal.split('-').map(Number),offset=(new Date(Date.UTC(y,mo-1,1)).getUTCDay()+6)%7,events={};function add(d,t){(events[d]??=[]).push(t)}pr.cycles.forEach(x=>{add(x.start,l('Wypłata ',"Pay ")+gb(x.salary));[...x.bills,...x.expenses].forEach(b=>add(b.date,b.name+' '+gb(b.amount)))});add(c.end,l('Następna wypłata',"Next payday"));out.innerHTML=top(l('Kalendarz',"Calendar"),l('<input aria-label="Miesiąc" id="month" type="month" value="',"<input aria-label=\"Month\" id=\"month\" type=\"month\" value=\"")+cal+'">')+'<article><div class="calendar">'+[l('Pn',"Mon"),l('Wt',"Tue"),l('Śr',"Wed"),l('Cz',"Thu"),l('Pt',"Fri"),l('So',"Sat"),l('Nd',"Sun")].map(x=>'<b>'+x+'</b>').join('')+'<div></div>'.repeat(offset)+Array.from({length:new Date(Date.UTC(y,mo,0)).getUTCDate()},(_,i)=>'<div class="day">'+(i+1)+(events[cal+'-'+String(i+1).padStart(2,'0')]||[]).map(e=>'<small>'+esc(e)+'</small>').join('')+'</div>').join('')+'</div></article>'}
- if(tab===l('Ustawienia',"Settings"))out.innerHTML=top(l('Ustawienia',"Settings"))+panel(l('Cykl profilu ',"Pay cycle for ")+esc(displayProfile()),c?row(l('Następna wypłata',"Next payday"),date(c.end),pr.freq==='monthly'?l('Co miesiąc',"Monthly"):pr.freq==='weekly'?l('Co tydzień',"Weekly"):l('Własna data',"Custom date"),btn(l('Edytuj cykl',"Edit cycle"),'schedule'))+btn(l('Rozlicz i rozpocznij nowy cykl',"Close cycle and start a new one"),'roll'):btn(l('Ustaw pierwszy cykl',"Set up first cycle"),'setup'))+panel(l('Kategorie',"Categories"),pr.cats.map(esc).join(' · ')+'<p></p>'+btn(l('Dodaj kategorię',"Add category"),'category'))+panel(l('Układ pulpitu',"Dashboard layout"),empty(l('Przeciągnij karty na pulpicie lub przesuń pierwszą kartę na koniec.',"Drag the dashboard cards or move the first card to the end."))+btn(l('Przesuń pierwszą kartę',"Move first card"),'rotate'))+((navigator.standalone||matchMedia('(display-mode: standalone)').matches)?'':panel(l('Dane na tym urządzeniu',"Data on this device"), l('<p>Ta aplikacja zapisuje budżety lokalnie na urządzeniu. Przenieś dane przez eksport/import JSON. Dane zapisują się w przeglądarce, a nie w pliku HTML. Na iPhonie używaj wersji PWA pod adresem HTTPS.</p>',"<p>This app stores budgets locally on your device. Transfer data using JSON export/import. Data is stored in the browser, not inside the HTML file. On iPhone, use the HTTPS PWA version.</p>")))+panel(l('Kopia danych',"Data backup"),empty(l('Oba profile są zapisane na tym urządzeniu. Kopia JSON zawiera oba budżety i nie jest szyfrowana, nawet przy włączonym PIN-ie.',"Both profiles are stored on this device. JSON backups contain both budgets and are not encrypted, even with a PIN."))+btn(l('Eksportuj JSON',"Export JSON"),'export')+' '+btn(l('Importuj JSON',"Import JSON"),'import')+' '+btn(l('Importuj z tekstu','Import from text'),'import-text'));
- if(tab===tabs[6])out.innerHTML+=pwa.settings();
+ if(tab===l('Ustawienia',"Settings"))out.innerHTML=top(l('Ustawienia',"Settings"))+panel(l('Cykl profilu ',"Pay cycle for ")+esc(displayProfile()),c?row(l('Następna wypłata',"Next payday"),date(c.end),pr.freq==='monthly'?l('Co miesiąc',"Monthly"):pr.freq==='weekly'?l('Co tydzień',"Weekly"):l('Własna data',"Custom date"),btn(l('Edytuj cykl',"Edit cycle"),'schedule'))+btn(l('Rozlicz i rozpocznij nowy cykl',"Close cycle and start a new one"),'roll'):btn(l('Ustaw pierwszy cykl',"Set up first cycle"),'setup'))+panel(l('Kategorie',"Categories"),pr.cats.map(esc).join(' · ')+'<p></p>'+btn(l('Dodaj kategorię',"Add category"),'category'))+panel(l('Układ pulpitu',"Dashboard layout"),empty(l('Przeciągnij karty na pulpicie lub przesuń pierwszą kartę na koniec.',"Drag the dashboard cards or move the first card to the end."))+btn(l('Przesuń pierwszą kartę',"Move first card"),'rotate'))+((navigator.standalone||matchMedia('(display-mode: standalone)').matches)?'':panel(l('Dane na tym urządzeniu',"Data on this device"), l('<p>Budżet zapisuje się na urządzeniu. Po połączeniu konta synchronizuje się również z chmurą. Na PC i iPhonie zaloguj się na to samo konto. JSON jest opcjonalną kopią zapasową.</p>',"<p>Your budget is saved on this device. Connect your account to sync with the cloud too. Use the same account on PC and iPhone. JSON is an optional backup.</p>")))+panel(l('Kopia danych',"Data backup"),empty(l('Oba profile są zapisane na tym urządzeniu. Kopia JSON zawiera oba budżety i nie jest szyfrowana, nawet przy włączonym PIN-ie.',"Both profiles are stored on this device. JSON backups contain both budgets and are not encrypted, even with a PIN."))+btn(l('Eksportuj JSON',"Export JSON"),'export')+' '+btn(l('Importuj JSON',"Import JSON"),'import')+' '+btn(l('Importuj z tekstu','Import from text'),'import-text'));
+ if(tab===tabs[6])out.innerHTML=cloud.panel()+panel(l('Wygląd','Appearance'),btn(l('Zmień jasny / ciemny','Toggle light / dark'),'theme'))+out.innerHTML+pwa.settings();
  if(tab===tabs[6]&&c)out.innerHTML+=panel(l('Przypomnienie o wypłacie','Payday reminder'),empty(l('W dniu wypłaty aplikacja zapyta o nową kwotę po otwarciu lub odblokowaniu. Plik kalendarza dodaje osobne przypomnienie o 09:00 na najbliższy termin. Po zmianie daty trzeba poprawić wpis w kalendarzu. Powiadomienia przy zamkniętej aplikacji włączysz w sekcji poniżej.','On payday the app asks for your new pay when opened or unlocked. The calendar file adds a separate reminder at 09:00 for the next payday. If the date changes, update the calendar event. Enable notifications while the app is closed in the section below.'))+btn(l('Dodaj do kalendarza','Add to calendar'),'payday-calendar'));
  if(tab===tabs[6])out.innerHTML+=panel(l('Prywatność i PIN','Privacy and PIN'),empty(vault?l('PIN włączony. Blokada po schowaniu aplikacji lub 5 minutach bezczynności.','PIN enabled. Locks when hidden or after 5 minutes of inactivity.'):l('PIN wyłączony. Dane lokalne bez szyfrowania.','PIN disabled. Local data is not encrypted.'))+btn(vault?l('Zmień PIN','Change PIN'):l('Włącz PIN','Enable PIN'),'pin')+(vault?' '+btn(l('Wyłącz PIN','Disable PIN'),'pin-remove'):''));
  if(tab===tabs[6])out.innerHTML+=panel(l('Reset danych','Reset data'),btn(l('Usuń wszystkie dane','Delete all data'),'reset-all','','reset-data'));
@@ -430,27 +434,32 @@ function entry(type,key){
  if(type==='income')html=named(l('Nazwa','Name'),x.name)+money(l('Kwota','Amount'),'amount',x.amount)+field(l('Data','Date'),'date','date',x.date,'required');
  if(type==='goal')html=named(l('Nazwa celu',"Goal name"),x?.name)+money(l('Kwota docelowa',"Target amount"),'target',x?.target??null);
  if(type==='rule')html=select(l('Powtarzanie',"Repeat"),'mode',{monthly:repeats.monthly,variable:repeats.variable},x.variable?'variable':'monthly')+empty(l('Zmiana dotyczy kolejnych cykli. Bieżący rachunek możesz edytować osobno.',"Changes apply to future cycles. You can edit the current bill separately."))+named(l('Nazwa',"Name"),x.name)+money(l('Kwota',"Amount"),'amount',x.amount)+field(l('Dzień miesiąca',"Day of month"),'day','number',x.day,'min="1" max="31" required');
+ if(['expense','bill','rule'].includes(type))html+='<label class="shared-check"><input type="checkbox" name="shared" '+(x?.shared?'checked':'')+'>'+l('Wydatek wspólny · dom i rodzina','Shared expense · home and family')+'</label>'+select(l('Kto płaci?','Who pays?'),'payer',{'Łukasz':'Łukasz','Żona':l('Żona','Wife')},state.active)+empty(l('Wpis obciąży budżet wybranej osoby. Wspólny koszt wpisuj tylko raz.','The entry is charged to the selected person. Record each shared cost only once.'));
  dialog(({income:l('Dodatkowy wpływ','Additional income'),expense:l('Wydatek',"Expense"),bill:l('Rachunek',"Bill"),plan:l('Plan kategorii',"Category budget"),rule:l('Cykliczny rachunek',"Recurring bill"),goal:l('Cel oszczędnościowy',"Savings goal")})[type],html,v=>write((s,q,n)=>{
- const a=(['goal','rule'].includes(type)?q:n)[lists[type]],item=a.find(t=>t.id===key)||{id:id()};const vAmt=cents(v.amount||v.target);
+ const source=(['goal','rule'].includes(type)?q:n)[lists[type]];
+ if(['expense','bill','rule'].includes(type)&&v.payer!==s.active){q=s.profiles[v.payer];if(type!=='rule'){n=q.cycles.find(c=>v.date>=c.start&&v.date<c.end&&!c.closed);if(!n)throw Error(l('Wybrana osoba musi mieć otwarty cykl obejmujący tę datę. Najpierw ustaw jej wypłatę.','The selected person needs an open pay cycle covering this date. Set up their pay first.'))}if(key){const at=source.findIndex(t=>t.id===key);if(at>=0)source.splice(at,1)}}
+ const a=(['goal','rule'].includes(type)?q:n)[lists[type]],item=a.find(t=>t.id===key)||(x?structuredClone(x):{id:id()});
+ if(['expense','bill','rule'].includes(type)){item.shared=v.shared==='on';if(v.payer!==s.active&&type==='bill'){delete item.rule;delete item.scheduled}}if(v.cat&&!q.cats.includes(v.cat))q.cats.push(v.cat);const vAmt=cents(v.amount||v.target);
  if(vAmt<=0)throw Error(l('Podaj kwotę większą od zera.',"Enter an amount greater than zero."));if(v.name!==undefined&&!v.name.trim())throw Error(l('Podaj nazwę.',"Enter a name."));
  const futureExpense=type==='expense'&&v.date>today();
  const oneOff=futureExpense||(type==='bill'&&x?.cat&&!x.rule);
  if(v.date&&((v.date<n.start&&!(type==='bill'&&x&&x.date<n.start))||(v.date>=n.end&&!oneOff)||(type==='income'&&v.date>today())))throw Error(l('Wybierz datę z bieżącego cyklu.',"Choose a date in the current cycle."));
  const recurring=v.repeat==='monthly'||v.repeat==='variable';
  if(type==='expense'&&(futureExpense||recurring)){
-  if(key)n.expenses.splice(n.expenses.indexOf(item),1);
-  const bill={id:item.id,name:v.name.trim(),amount:vAmt,date:v.date,cat:v.cat,paid:!futureExpense};
+  if(key){const at=n.expenses.findIndex(t=>t.id===key);if(at>=0)n.expenses.splice(at,1);}
+  const bill={id:item.id,name:v.name.trim(),amount:vAmt,date:v.date,cat:v.cat,shared:item.shared,paid:!futureExpense,...(!futureExpense?{paidOn:v.date}:{})};
   n.bills.push(bill);
   if(recurring)startBillSeries(q,n,bill,v.repeat);
   return;
  }
  if(type==='plan'&&a.some(t=>t.cat===v.cat&&t.id!==key))throw Error(l('Ta kategoria ma już plan.',"This category already has a budget."));
  if(type==='goal')Object.assign(item,{name:v.name.trim(),balance:item.balance||0,target:vAmt});else{item.amount=vAmt;if(v.name)item.name=v.name.trim();if(v.date)item.date=v.date;if(v.cat)item.cat=v.cat;if(v.day)item.day=Number(v.day);if(type==='bill')item.paid=item.paid||false}
- if(!key)a.push(item);
- if(type==='rule')item.variable=v.mode==='variable';
+ if(!a.some(t=>t.id===item.id))a.push(item);
+ if(type==='rule'){item.variable=v.mode==='variable';for(const c of q.cycles)for(const b of c.bills)if(!c.closed&&!b.paid&&b.rule===item.id)b.shared=item.shared;}
  if(type==='bill'){
   item.estimated=false;
   const rule=q.rules.find(r=>r.id===item.rule);
+  if(rule){rule.shared=item.shared;for(const b of n.bills)if(!b.paid&&b.rule===rule.id)b.shared=item.shared;}
   if(rule?.variable){
    if(!rule.lastConfirmed||rule.lastConfirmed<=item.date){
     rule.lastConfirmed=item.date;rule.amount=item.amount;
@@ -463,6 +472,11 @@ function entry(type,key){
 }
 async function action(act,key){
  if(!state)return;
+ if(act.startsWith('cloud-'))return cloud.action(act);
+ if(act==='theme'){document.documentElement.dataset.theme=document.documentElement.dataset.theme==='light'?'dark':'light';localStorage.setItem('payday-theme',document.documentElement.dataset.theme);return}
+ if(act==='more'){const old=$('#more-menu');if(old){old.remove();return}const menu=document.createElement('div');menu.id='more-menu';menu.innerHTML=tabs.slice(3).map(t=>btn(t,'tab',t)).join('');document.body.append(menu);return}
+ if(act==='shared-open'){tab=tabs[1];render();$('#household')?.scrollIntoView({behavior:'smooth'});return}
+ if(act==='shared-settings')return sharedSettings();
  if(act.startsWith('pwa-'))return pwa.action(act);
  if(act==='payday-later'){modal.close();return}
  if(act==='payday-calendar'){
@@ -474,7 +488,7 @@ async function action(act,key){
  if(act==='pin-remove')return pinSettings(true);
  const c=cur(),pr=p();
  if(act==='chart-month'){reportMonth=key;render();$('#report-month')?.scrollIntoView({block:'center'});$('#report-month')?.focus({preventScroll:true});return}
- if(act==='tab'){tab=key;render();return}
+ if(act==='tab'){document.querySelector('#more-menu')?.remove();tab=key;render();return}
  if(act==='salary'){
   return dialog(l('Wypłata za bieżący cykl',"Pay for this cycle"),empty(l('Data wypłaty: ',"Payday: ")+date(c.start))+money(l('Otrzymana wypłata netto',"Take-home pay received"),'salary',c.salary),v=>write((s,q,n)=>{
    const amount=cents(v.salary);
@@ -486,7 +500,7 @@ async function action(act,key){
  if(lists[act])return entry(act,key);
  if(act.startsWith('del-')){const t=act.slice(4);return dialog(l('Usunąć wpis?',"Delete this entry?"),empty(t==='rule'?l('Dotychczasowe rachunki pozostaną w historii.',"Existing bills will remain in your history."):l('Usunięcie przeliczy odpowiednie zestawienia.',"Deleting this entry will update your totals.")),()=>write((s,q,n)=>{const a=(['goal','rule'].includes(t)?q:n)[lists[t]],i=a.findIndex(x=>x.id===key);if(t==='goal'&&a[i].balance)throw Error(l('Cel z odłożonymi środkami można edytować.',"You can edit a goal with funds already saved."));if(t==='bill'&&a[i].rule)(n.skipped??=[]).push(a[i].rule+'@'+(a[i].scheduled||a[i].date));a.splice(i,1)}),l('Usuń',"Delete"))}
  if(act==='daily'){daily=!daily;render();return}
- if(act==='paid')return write((s,q,n)=>{const x=n.bills.find(x=>x.id===key);if(x.estimated)throw Error(l('Najpierw potwierdź kwotę z zestawienia.',"Confirm the amount on your statement first."));if(x.cat&&!x.paid&&x.date>=n.end)throw Error(l('Jeśli kwotę pobrano wcześniej, zmień datę na dzień pobrania.',"If the payment was taken earlier, change the date to the payment date."));x.paid=!x.paid});
+ if(act==='paid')return write((s,q,n)=>{const x=n.bills.find(x=>x.id===key);if(x.estimated)throw Error(l('Najpierw potwierdź kwotę z zestawienia.',"Confirm the amount on your statement first."));if(x.cat&&!x.paid&&x.date>=n.end)throw Error(l('Jeśli kwotę pobrano wcześniej, zmień datę na dzień pobrania.',"If the payment was taken earlier, change the date to the payment date."));x.paid=!x.paid;if(x.paid)x.paidOn=today();else delete x.paidOn});
  if(act==='reconcile'){
   const check=balanceCheck(c);
   if(!check?.difference)return;
@@ -546,14 +560,14 @@ async function action(act,key){
    if(v.json.length>20000000)throw Error(l('Kopia jest za duża.','Backup is too large.'));
    const imported=migrateLayout(JSON.parse(v.json));
    if(!valid(imported))throw Error(l('Nieprawidłowa kopia Payday Budget Pro.','Invalid Payday Budget Pro backup.'));
-   return write(s=>{Object.assign(s,{version:1,profiles:imported.profiles,active:imported.active});tab=tabs[0];daily=false;hist=reportMonth=cal=''});
+   return write(s=>{Object.assign(s,{version:1,profiles:imported.profiles,active:imported.active,household:imported.household||{method:'equal',share:50}});tab=tabs[0];daily=false;hist=reportMonth=cal=''});
   },l('Przywróć oba profile','Restore both profiles'));
   return;
  }
 
  if(act==='reset-all'){
   return dialog(l('Usunąć dane obu profili?','Delete data for both profiles?'),
-   empty(l('Wszystkie cykle, rachunki, wydatki i oszczędności obu profili zostaną usunięte z tego urządzenia. Kopię możesz zapisać wcześniej przez Eksportuj JSON.','All cycles, bills, expenses and savings for both profiles will be removed from this device. You can export a JSON backup first.')),
+   empty(l('Wszystkie cykle, rachunki, wydatki i oszczędności obu profili zostaną usunięte. Przy zalogowanym koncie reset zsynchronizuje się z innymi urządzeniami. Kopię możesz zapisać wcześniej przez Eksportuj JSON.','All cycles, bills, expenses and savings for both profiles will be removed. When signed in, this reset also syncs to your other devices. You can export a JSON backup first.')),
    async ()=>{
     const saved=await write(draft=>Object.assign(draft,fresh()));
     if(!saved)return false;
@@ -565,19 +579,56 @@ async function action(act,key){
 }
 document.addEventListener('click',e=>{const b=e.target.closest('[data-act]');if(b)action(b.dataset.act,b.dataset.key).catch(err=>toast(err.message))});
 $('#profile').onchange=async e=>{const v=e.target.value;hist=reportMonth=cal='';daily=false;try{await write(s=>s.active=v)}catch(err){toast(err.message);render()}};
-out.onchange=e=>{if(e.target.id==='report-month')reportMonth=e.target.value;else if(e.target.id==='history')hist=e.target.value;else if(e.target.id==='month'&&e.target.value)cal=e.target.value;else return;render()};
+out.onchange=e=>{if(e.target.id==='shared-month'){sharedMonth=e.target.value;render();return}else if(e.target.id==='report-month')reportMonth=e.target.value;else if(e.target.id==='history')hist=e.target.value;else if(e.target.id==='month'&&e.target.value)cal=e.target.value;else return;render()};
 out.ondragstart=e=>{drag=e.target.closest('[data-widget]')?.dataset.widget||''};out.ondragover=e=>{if(drag)e.preventDefault()};out.ondrop=async e=>{const k=e.target.closest('[data-widget]')?.dataset.widget;if(!k||!drag||k===drag)return;e.preventDefault();const from=drag;drag='';try{await write((s,q)=>{q.order.splice(q.order.indexOf(from),1);q.order.splice(q.order.indexOf(k),0,from)})}catch(err){toast(err.message)}};out.ondragend=()=>drag='';
 function valid(s){
  const str=v=>typeof v==='string'&&v.trim().length>0, num=Number.isSafeInteger,pos=v=>num(v)&&v>=0,dt=v=>typeof v==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(v)&&Number.isFinite(Date.parse(v))&&new Date(v).toISOString().slice(0,10)===v;
- const day=v=>Number.isInteger(v)&&v>=1&&v<=31,arr=(a,f)=>Array.isArray(a)&&a.every(f),records=(a,f)=>arr(a,x=>x&&str(x.id)&&f(x))&&new Set(a.map(x=>x.id)).size===a.length;
+ const day=v=>Number.isInteger(v)&&v>=1&&v<=31,arr=(a,f)=>Array.isArray(a)&&a.every(f),records=(a,f)=>arr(a,x=>x&&str(x.id)&&(x.shared===undefined||typeof x.shared==='boolean')&&(x.paidOn===undefined||dt(x.paidOn))&&f(x))&&new Set(a.map(x=>x.id)).size===a.length;
+ if(s?.household&&(!['equal','income','custom'].includes(s.household.method)||!Number.isFinite(s.household.share)||s.household.share<0||s.household.share>100))return false;
  if(s?.version!==1||!['Łukasz','Żona'].includes(s.active))return false;
  return ['Łukasz','Żona'].every(k=>{const q=s.profiles?.[k];return q&&Object.hasOwn(modes,q.freq)&&day(q.day)&&arr(q.cats,str)&&q.cats.length&&Array.isArray(q.order)&&[...q.order].sort().join(',')==='daily,days'&&records(q.rules,x=>str(x.name)&&pos(x.amount)&&day(x.day))&&records(q.goals,x=>str(x.name)&&pos(x.balance)&&pos(x.target)&&x.target>0)&&arr(q.cycles,(n,i)=>dt(n.start)&&dt(n.end)&&diff(n.start,n.end)>0&&diff(n.start,n.end)<=730&&pos(n.salary)&&num(n.carry)&&pos(n.saved)&&(n.incomes===undefined||records(n.incomes,x=>str(x.name)&&dt(x.date)&&pos(x.amount)))&&(n.actual===null||num(n.actual))&&(!n.closed||num(n.closingBalance)&&pos(n.closingSaved))&&(!n.skipped||arr(n.skipped,str))&&records(n.plans,x=>q.cats.includes(x.cat)&&pos(x.amount))&&records(n.expenses,x=>str(x.name)&&dt(x.date)&&q.cats.includes(x.cat)&&pos(x.amount))&&records(n.bills,x=>str(x.name)&&dt(x.date)&&pos(x.amount)&&typeof x.paid==='boolean'&&(x.cat===undefined||q.cats.includes(x.cat))))&&q.cycles.every((n,i)=>i===0||n.start===q.cycles[i-1].end&&q.cycles[i-1].closed)})
 }
-$('#file').onchange=async e=>{try{const f=e.target.files[0];if(!f)return;if(f.size>20000000)throw Error(l('Plik jest za duży.',"The file is too large."));const imported=migrateLayout(JSON.parse(await f.text()));if(!valid(imported))throw Error(l('Nieprawidłowa kopia Payday Budget Pro.',"Invalid Payday Budget Pro backup."));dialog(l('Przywrócić oba profile?',"Restore both profiles?"),empty(l('Import zastąpi obecne budżety. Możesz najpierw wyeksportować obecną kopię.',"Importing will replace your current budgets. You can export a backup first.")),()=>write(s=>{Object.assign(s,{version:1,profiles:imported.profiles,active:imported.active});tab=l('Pulpit',"Dashboard");daily=false;hist=cal=''}),l('Przywróć',"Restore"))}catch(err){toast(err.message)}finally{e.target.value=''}};
-try{const open=indexedDB.open('payday-budget-pro-portable',1);open.onupgradeneeded=()=>open.result.createObjectStore('budget');db=await req(open);const saved=await req(db.transaction('budget').objectStore('budget').get(1));revision=saved?.revision||0;if(saved?.encrypted)showUnlock();else{state=migrateLayout(saved?.state||fresh());render()}}catch{out.textContent=l('Nie udało się otworzyć lokalnej bazy. Sprawdź, czy przeglądarka pozwala zapisywać dane.',"Could not open the local database. Check that your browser allows data storage.")}
+function householdPanel(){
+ const month=sharedMonth||today().slice(0,7),r=sharedTotals(state,month,today());
+ const names=['Łukasz',l('Żona','Wife')];
+ const method=r.method==='income'?l('Proporcjonalnie do dochodów','Proportional to income'):r.method==='custom'?l('Własny podział','Custom split'):'50 / 50';
+ const people=names.map((name,i)=>'<div class="fair-person"><span>'+name+'</span><strong>'+gb(r.paid[i])+'</strong><small>'+l('Zapłacone wspólnie','Shared costs paid')+' · '+(r.total?Math.round(r.paid[i]/r.total*100):0)+'%</small><small>'+l('Obciążenie dochodu: ','Share of income: ')+(r.income[i]?Math.round(r.paid[i]/r.income[i]*100)+'%':'—')+'</small></div>').join('');
+ const settle=r.settlement===null?l('Uzupełnij dochody w wybranym miesiącu, aby obliczyć proporcje.','Add income for the selected month to calculate proportions.'):r.settlement===0?l('Według wybranego podziału jesteście na równo.','You are even under the selected split.'):r.settlement>0?l('Do wyrównania od żony dla Łukasza: ','To balance: Wife → Łukasz: ')+gb(r.settlement):l('Do wyrównania od Łukasza dla żony: ','To balance: Łukasz → Wife: ')+gb(-r.settlement);
+ return '<article id="household"><p class="eyebrow">'+l('WSPÓLNY DOM','OUR HOUSEHOLD')+'</p><div class="line"><h2>'+l('Jak dzielimy koszty?','How do we share the costs?')+'</h2><input id="shared-month" aria-label="'+l('Miesiąc porównania','Comparison month')+'" type="month" value="'+esc(month)+'"></div><p>'+l('Tylko oznaczone wydatki wspólne i opłacone rachunki. Wpisuj każdą płatność raz, u osoby, która zapłaciła.','Only marked shared expenses and paid bills. Record each payment once, under the person who paid.')+'</p><div class="fair-columns">'+people+'</div>'+(r.total?'<div class="fair-track"><i style="width:'+r.paid[0]/r.total*100+'%"></i><i style="width:'+r.paid[1]/r.total*100+'%"></i></div>':'')+row(l('Łącznie','Total'),method,gb(r.total),btn(l('Ustaw podział','Set split'),'shared-settings'))+'<p>'+settle+'</p><small>'+l('Dochody: wypłaty i dodatkowe wpływy z datą w tym miesiącu. To porównanie wpłat, nie zapis przelewu wyrównującego.','Income: pay and additional income dated in this month. This compares contributions; it does not record a settlement transfer.')+'</small>'+(r.entries.length?'<details><summary>'+l('Pokaż wspólne płatności','Show shared payments')+'</summary>'+r.entries.map(x=>row(x.name,(x.payer==='Żona'?l('Żona','Wife'):x.payer)+' · '+date(x.day),gb(x.amount))).join('')+'</details>':'')+'</article>';
+}
+function sharedSettings(){const h=state.household||{method:'equal',share:50};return dialog(l('Podział wspólnych kosztów','Shared cost split'),select(l('Zasada podziału','Split rule'),'method',{equal:'50 / 50',income:l('Proporcjonalnie do dochodów','Proportional to income'),custom:l('Własne procenty','Custom percentages')},h.method)+field(l('Udział Łukasza (%) · dla własnego podziału','Łukasz’s share (%) · for custom split'),'share','number',h.share,'required min="0" max="100" step="0.1"'),v=>write(s=>{const share=Number(v.share);if(!Number.isFinite(share)||share<0||share>100)throw Error(l('Podaj procent od 0 do 100.','Enter a percentage from 0 to 100.'));s.household={method:v.method,share}}))}
+const cloud=setupCloud({l,esc,dialog,toast,
+ read:()=>({state,meta:syncMeta}),
+ canApply:()=>!!state&&!busy&&!modal.open&&!document.hidden,
+ refresh:()=>{if(state&&!busy&&!modal.open&&(tab===tabs[6]||!cur()))render()},
+ saveMeta:async(meta,expected)=>{
+  if(!state||busy)return false;
+  if(expected&&JSON.stringify({...state,active:'Łukasz'})!==expected)return false;
+  busy=true;try{await storeRecord(state,vault,meta);return true}finally{busy=false}
+ },
+ applyRemote:async(remote,meta,expected,explicit=false)=>{
+  if(!state||busy||(!explicit&&modal.open))return false;
+  if(JSON.stringify({...state,active:'Łukasz'})!==expected)return false;
+  const next=migrateLayout(structuredClone(remote));if(!valid(next))throw Error(l('Zapis z chmury ma nieprawidłowy format. Nie zmieniono danych lokalnych.','Cloud data has an invalid format. Local data was not changed.'));
+  next.active=state.active;busy=true;
+  try{const tx=db.transaction('budget','readwrite'),st=tx.objectStore('budget');const backup=await req(st.get(1));await req(st.put(backup,'pre-cloud-backup'));await storeRecord(next,vault,meta);state=next;render();pwa.sync().catch(()=>{});return true}finally{busy=false}
+ },
+ restoreBackup:async(pin)=>{
+  const saved=await req(db.transaction('budget').objectStore('budget').get('pre-cloud-backup'));
+  if(!saved)throw Error(l('Nie ma jeszcze kopii sprzed synchronizacji na tym urządzeniu.','There is no pre-sync backup on this device yet.'));
+  const restored=saved.encrypted?(await openState(saved.encrypted,pin||'')).state:saved.state;
+  if(!valid(restored))throw Error(l('Nieprawidłowa kopia.','Invalid backup.'));
+  const tx=db.transaction('budget','readwrite'),st=tx.objectStore('budget');const current=await req(st.get(1));await req(st.put(current,'pre-cloud-backup'));
+  await write(s=>Object.assign(s,restored));
+ }
+});
+
+$('#file').onchange=async e=>{try{const f=e.target.files[0];if(!f)return;if(f.size>20000000)throw Error(l('Plik jest za duży.',"The file is too large."));const imported=migrateLayout(JSON.parse(await f.text()));if(!valid(imported))throw Error(l('Nieprawidłowa kopia Payday Budget Pro.',"Invalid Payday Budget Pro backup."));dialog(l('Przywrócić oba profile?',"Restore both profiles?"),empty(l('Import zastąpi obecne budżety. Możesz najpierw wyeksportować obecną kopię.',"Importing will replace your current budgets. You can export a backup first.")),()=>write(s=>{Object.assign(s,{version:1,profiles:imported.profiles,active:imported.active,household:imported.household||{method:'equal',share:50}});tab=l('Pulpit',"Dashboard");daily=false;hist=cal=''}),l('Przywróć',"Restore"))}catch(err){toast(err.message)}finally{e.target.value=''}};
+try{const open=indexedDB.open('payday-budget-pro-portable',1);open.onupgradeneeded=()=>open.result.createObjectStore('budget');db=await req(open);const saved=await req(db.transaction('budget').objectStore('budget').get(1));revision=saved?.revision||0;syncMeta=saved?.sync||{};if(saved?.encrypted)showUnlock();else{state=migrateLayout(saved?.state||fresh());render()}}catch{out.textContent=l('Nie udało się otworzyć lokalnej bazy. Sprawdź, czy przeglądarka pozwala zapisywać dane.',"Could not open the local database. Check that your browser allows data storage.")}
 
 function refreshDay(){if(state&&!document.hidden&&today()!==renderedDate)render()}
 document.addEventListener('visibilitychange',refreshDay);
 window.addEventListener('pageshow',refreshDay);
 setInterval(refreshDay,60000);
+cloud.start();
 </script></body></html>
