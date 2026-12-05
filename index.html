@@ -516,9 +516,9 @@ async function action(act,key){
  }
  if(act==='balance'){
   const first=pr.cycles.length===1;
-  const opening=first?money(l('Saldo tuż przed pierwszą wypłatą',"Balance just before your first pay"),'opening',c.carry,true):'';
-  return dialog(l('Kontrola salda',"Balance check"),opening+field(l('Aktualne saldo w banku (£) · puste przywraca obliczenia z wpisów',"Current bank balance (£) · leave blank to use recorded transactions"),'value','number',c.actual===null?'':c.actual/100,'step=".01"')+empty(l('Porównuj saldo tego samego konta. Przed wpisaniem salda oznacz pobrane rachunki jako opłacone. Późniejsze wpisy zmieniają saldo obliczeniowe; kwota nie jest pobierana automatycznie z banku.',"Use the balance from the same account. Before entering the balance, mark withdrawn bills as paid. Subsequent entries adjust the calculated balance; there is no live bank connection.")),v=>write((s,q,n)=>{
-   if(first)n.carry=cents(v.opening);
+  const opening=first?'<details><summary>'+l('Opcjonalnie: popraw saldo sprzed pierwszej wypłaty','Optional: adjust the balance before your first pay')+'</summary>'+field(l('Saldo początkowe (£) · możesz zostawić puste','Opening balance (£) · you can leave this blank'),'opening','number','','step=".01"')+'</details>':'';
+  return dialog(l('Kontrola salda',"Balance check"),field(l('Aktualne saldo w banku (£) · puste przywraca obliczenia z wpisów',"Current bank balance (£) · leave blank to use recorded transactions"),'value','number',c.actual===null?'':c.actual/100,'step=".01"')+opening+empty(l('Porównuj saldo tego samego konta. Przed wpisaniem salda oznacz pobrane rachunki jako opłacone. Późniejsze wpisy zmieniają saldo obliczeniowe; kwota nie jest pobierana automatycznie z banku.',"Use the balance from the same account. Before entering the balance, mark withdrawn bills as paid. Subsequent entries adjust the calculated balance; there is no live bank connection.")),v=>write((s,q,n)=>{
+   if(first&&v.opening?.trim())n.carry=cents(v.opening);
    n.actual=v.value===''?null:cents(v.value);
    n.checkedOn=today();
    n.checkedExpected=metrics(n).expected;
