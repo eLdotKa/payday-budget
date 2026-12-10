@@ -220,7 +220,7 @@ const money=(label,name,n=0,signed=false)=>field(label+' (£)',name,'number',n==
 const select=(label,name,values,v)=>'<label>'+label+'<select name="'+name+'">'+Object.entries(values).map(([k,t])=>'<option value="'+esc(k)+'" '+(k===v?'selected':'')+'>'+esc(t)+'</option>').join('')+'</select></label>';
 const named=(label,val='')=>field(label,'name','text',val,'required maxlength="80"');
 const cents=s=>Math.round(Number(s)*100), last=a=>a[a.length-1], total=(a)=>sum(a,x=>x.amount);
-const tabs=[l('Pulpit',"Dashboard"),l('Wydatki',"Spending"),l('Rachunki',"Bills"),l('Oszczędności',"Savings"),l('Kalendarz',"Calendar"),l('Raporty',"Reports"),l('Ustawienia',"Settings")];
+const tabs=[l('Pulpit',"Dashboard"),l('Wydatki',"Spending"),l('Rachunki',"Bills"),l('Oszczędności',"Savings"),l('Kalendarz',"Calendar"),l('Raporty',"Reports"),l('Ustawienia',"Settings"),l('Wspólny dom','Household')];
 let syncMeta={},sharedMonth='',db,state,revision=0,tab=l('Pulpit',"Dashboard"),daily=false,hist='',reportMonth='',cal='',drag='',saveForm,busy=false,timer;
 const languageButton=$('#language-switch');
 $('#lock-now').onclick=lockApp;
@@ -369,6 +369,7 @@ function render(){
  setTimeout(paydayPrompt,0);
  renderedDate=today();
  const pr=p(),c=cur();$('#profile').value=state.active;$('#nav').hidden=daily;$('#nav').style.display=daily?'none':'';$('#nav').innerHTML=tabs.map(n=>btn(n,'tab',n,tab===n?'active':'')).join('')+btn(l('Więcej','More'),'more','',tabs.indexOf(tab)>2?'more-nav active':'more-nav');
+ if(tab===tabs[7]){out.innerHTML=householdComparison();return}
  if(!c&&tab!==l('Ustawienia',"Settings")){out.innerHTML=top(l('Twój budżet',"Your budget"))+l('<section class="hero setup"><b>Profil ',"<section class=\"hero setup\"><b>Profile ")+esc(displayProfile())+l('</b><h1>Pierwszy cykl wypłaty</h1><p>Podaj kwotę ostatniej wypłaty. Budżet obejmie okres do dnia przed następną wypłatą.</p>',"</b><h1>First pay cycle</h1><p>Enter your latest take-home pay. Your budget runs until the day before your next payday.</p>")+btn(l('Wpisz pierwszą wypłatę',"Enter first pay"),'setup','','primary')+' '+btn(l('Przenieś dane z kopii JSON','Import existing JSON backup'),'import')+'</section>'+cloud.panel();return}
  const m=c&&metrics(c);
  const basis=c&&Number.isSafeInteger(c.actual)&&Number.isSafeInteger(c.checkedExpected)?l(' · Na podstawie salda z ',' · Based on balance checked ')+date(c.checkedOn):l(' · Na podstawie wpisów',' · Based on recorded transactions');
@@ -409,7 +410,7 @@ function render(){
    const rule=rules.get(bill.rule);
    const showSchedule=rule&&!listed.has(rule.id);
    if(rule)listed.add(rule.id);
-   return bills([bill],true)+(showSchedule?schedule(rule):'');
+   return bills([bill],true)+btn(bill.shared?l('☑ Wspólny','☑ Shared'):l('☐ Wspólny','☐ Shared'),'toggle-shared',bill.id)+(showSchedule?schedule(rule):'');
   }).join('');
   const other=pr.rules.filter(rule=>!listed.has(rule.id)).map(rule=>row(rule.name,l('Poza tym cyklem','Outside this cycle'),'',schedule(rule))).join('');
   out.innerHTML=top(l('Rachunki','Bills'),btn(l('+ Rachunek','+ Bill'),'bill','','primary'))+panel(l('Podsumowanie cyklu','Cycle summary'),summary)+panel(l('Lista rachunków','Bill list'),(entries+other)||empty(l('Dodaj pierwszy rachunek.','Add your first bill.')));
@@ -497,7 +498,14 @@ async function action(act,key){
  if(act.startsWith('cloud-'))return cloud.action(act);
  if(act==='theme'){document.documentElement.dataset.theme=document.documentElement.dataset.theme==='light'?'dark':'light';localStorage.setItem('payday-theme',document.documentElement.dataset.theme);return}
  if(act==='more'){const old=$('#more-menu');if(old){old.remove();return}const menu=document.createElement('div');menu.id='more-menu';menu.innerHTML=tabs.slice(3).map(t=>btn(t,'tab',t)).join('');document.body.append(menu);return}
- if(act==='shared-open'){tab=tabs[1];render();$('#household')?.scrollIntoView({behavior:'smooth'});return}
+ if(act==='shared-open'){tab=tabs[7];render();return}
+ if(act==='toggle-shared')return write((s,q,n)=>{
+  const bill=n.bills.find(b=>b.id===key);if(!bill)return;
+  bill.shared=!bill.shared;
+  const rule=q.rules.find(r=>r.id===bill.rule);
+  if(rule){rule.shared=bill.shared;for(const b of n.bills)if(!b.paid&&b.rule===rule.id)b.shared=rule.shared;}
+ });
+ if(act==='declared-pay')return declareHouseholdPay();
  if(act==='shared-settings')return sharedSettings();
  if(act.startsWith('pwa-'))return pwa.action(act);
  if(act==='payday-later'){modal.close();return}
@@ -613,6 +621,39 @@ function valid(s){
  if(s?.household&&(!['equal','income','custom'].includes(s.household.method)||!Number.isFinite(s.household.share)||s.household.share<0||s.household.share>100))return false;
  if(s?.version!==1||!['Łukasz','Żona'].includes(s.active))return false;
  return ['Łukasz','Żona'].every(k=>{const q=s.profiles?.[k];return q&&Object.hasOwn(modes,q.freq)&&day(q.day)&&arr(q.cats,str)&&q.cats.length&&Array.isArray(q.order)&&[...q.order].sort().join(',')==='daily,days'&&records(q.rules,x=>str(x.name)&&pos(x.amount)&&day(x.day))&&records(q.goals,x=>str(x.name)&&pos(x.balance)&&pos(x.target)&&x.target>0)&&arr(q.cycles,(n,i)=>dt(n.start)&&dt(n.end)&&diff(n.start,n.end)>0&&diff(n.start,n.end)<=730&&pos(n.salary)&&num(n.carry)&&pos(n.saved)&&(n.incomes===undefined||records(n.incomes,x=>str(x.name)&&dt(x.date)&&pos(x.amount)))&&(n.actual===null||num(n.actual))&&(!n.closed||num(n.closingBalance)&&pos(n.closingSaved))&&(!n.skipped||arr(n.skipped,str))&&records(n.plans,x=>q.cats.includes(x.cat)&&pos(x.amount))&&records(n.expenses,x=>str(x.name)&&dt(x.date)&&q.cats.includes(x.cat)&&pos(x.amount))&&records(n.bills,x=>str(x.name)&&dt(x.date)&&pos(x.amount)&&typeof x.paid==='boolean'&&(x.cat===undefined||q.cats.includes(x.cat))))&&q.cycles.every((n,i)=>i===0||n.start===q.cycles[i-1].end&&q.cycles[i-1].closed)})
+}
+function householdPay(month){
+ return ['Łukasz','Żona'].map((name,i)=>{
+  const declared=state.declaredPay?.[month]?.[i];
+  if(Number.isSafeInteger(declared))return declared;
+  const cycles=state.profiles[name].cycles.filter(c=>c.start.startsWith(month));
+  return cycles.length?sum(cycles,c=>c.salary):null;
+ });
+}
+function declareHouseholdPay(){
+ const month=sharedMonth||today().slice(0,7),pay=householdPay(month);
+ const inputs=['Łukasz',l('Żona','Wife')].map((name,i)=>field(name+' (£)','pay'+i,'number',pay[i]===null?'':pay[i]/100,'required min="0" step=".01"')).join('');
+ return dialog(l('Wypłaty netto','Take-home pay')+' · '+month,inputs,v=>write(s=>{
+  const values=[cents(v.pay0),cents(v.pay1)];
+  if(!values.every(n=>Number.isSafeInteger(n)&&n>=0))throw Error(l('Sprawdź kwoty wypłat.','Check the pay amounts.'));
+  (s.declaredPay??={})[month]=values;
+ }));
+}
+function householdComparison(){
+ const month=sharedMonth||today().slice(0,7),pay=householdPay(month);
+ const r=sharedTotals(state,month,today()),income=pay[0]+pay[1];
+ const ready=pay.every(v=>v!==null)&&income>0;
+ const firstTarget=ready?Math.round(r.total*pay[0]/income):0;
+ const people=['Łukasz',l('Żona','Wife')].map((name,i)=>{
+  const target=i===0?firstTarget:r.total-firstTarget;
+  return panel(name,row(l('Wypłata netto','Take-home pay'),'',pay[i]===null?'—':gb(pay[i]))+
+   row(l('Zapłacono','Paid'),r.total?(100*r.paid[i]/r.total).toFixed(1)+'%':'',gb(r.paid[i]))+
+   (ready?row(l('Udział według wypłaty','Income-based share'),(100*pay[i]/income).toFixed(1)+'%',gb(target)):''));
+ }).join('');
+ const delta=r.paid[0]-firstTarget;
+ const settlement=ready?row(delta>0?l('Żona → Łukasz','Wife → Łukasz'):delta<0?l('Łukasz → Żona','Łukasz → Wife'):l('Na równo','Even'),l('Do wyrównania','To settle'),gb(Math.abs(delta))):empty(l('Podaj obie wypłaty netto, aby obliczyć proporcje.','Enter both take-home pay amounts to calculate the split.'));
+ return top(l('Wspólny dom','Household'),btn(l('Podaj wypłaty','Enter pay'),'declared-pay'))+'<label>'+l('Miesiąc','Month')+'<input type="month" id="shared-month" value="'+esc(month)+'"></label>'+row(l('Opłacone koszty wspólne','Shared costs paid'),'',gb(r.total))+'<div class="columns">'+people+'</div>'+settlement+
+ (r.entries.length?panel(l('Wspólne płatności','Shared payments'),r.entries.map(x=>row(x.name,x.payer+' · '+date(x.day),gb(x.amount))).join('')):'');
 }
 function householdPanel(){
  const month=sharedMonth||today().slice(0,7),r=sharedTotals(state,month,today());
